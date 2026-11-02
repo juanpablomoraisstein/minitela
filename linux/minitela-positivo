@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    --pin|--unpin)
+        echo 'O modo fixo foi removido. Use os controles normais do aplicativo.' >&2
+        exit 2
+        ;;
+esac
+background=0
+if [ "${1:-}" = "--background" ]; then background=1; shift; fi
+# When installed, the user service owns the process across login and resume.
+if [ "${MINITELA_SERVICE_PROCESS:-0}" != 1 ] && systemctl --user cat minitela.service >/dev/null 2>&1; then
+    if [ "${1:-}" = "--stop" ]; then exec systemctl --user stop minitela.service; fi
+    systemctl --user start minitela.service
+    if [ "$background" = 1 ]; then exit 0; fi
+    exec python3 -c '
+import socket,time
+for attempt in range(80):
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(.2)
+            connection.connect("/tmp/minitela_socket")
+            connection.sendall(b"show")
+        break
+    except OSError:
+        time.sleep(.2)
+else:
+    raise SystemExit("MiniTela ainda não está disponível; confira a conexão USB e o serviço.")
+'
+fi
+# Reuse the actual process instead of starting more hidden instances.
+if pgrep -u "$(id -u)" -x minitela >/dev/null; then
+    if [ "$background" = 1 ]; then exit 0; fi
+    exec python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect("/tmp/minitela_socket"); s.sendall(b"show"); s.close()'
+fi
+# The vendor leaves this socket behind after exiting.
+if [ -S /tmp/minitela_socket ]; then rm -f /tmp/minitela_socket; fi
+export PATH="/usr/lib/minitela-positivo/compat:$PATH"
+export GDK_BACKEND=x11
+export GDK_SCALE=1
+export GDK_DPI_SCALE=1
+export LD_PRELOAD="${XDG_DATA_HOME:-$HOME/.local/share}/minitela-images/libminitela-images.so${LD_PRELOAD:+:$LD_PRELOAD}"
+# The vendor starts in the tray. Ask its socket server to show the window once ready.
+if [ "$background" = 0 ]; then
+python3 -c '
+import socket,time
+for attempt in range(40):
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(.2)
+            connection.connect("/tmp/minitela_socket")
+            connection.sendall(b"show")
+        break
+    except OSError:
+        time.sleep(.2)
+' &
+fi
+exec /usr/share/minitela/minitela "$@"

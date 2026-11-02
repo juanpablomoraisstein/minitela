@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+*.so
+*.acf
+*.gif
+*.jpg
+*.png
+*.log
+*.exe
+*.dll
+workspace/
+wineprefix/
+settings.json
+display.ini
