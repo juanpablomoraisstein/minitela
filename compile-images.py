@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -15,7 +14,11 @@ data = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MiniTela" if os.name
 destination = data / "minitela-images/Texture.acf"
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", type=Path, default=destination)
-parser.add_argument("--gif", type=Path, help="Use an animated GIF in the first image position")
+media_source = parser.add_mutually_exclusive_group()
+media_source.add_argument("--gif", type=Path, help="Use an animated GIF in the first image position")
+media_source.add_argument("--video", type=Path, help="Convert a video (up to 50 MB) for the first image position")
+parser.add_argument("--prepare-only", action="store_true",
+    help="Only convert --gif/--video into the GIF at --output and print a JSON summary")
 args = parser.parse_args()
 tools = Path(__file__).resolve().parent / "tools"
 if not tools.exists():
@@ -23,6 +26,17 @@ if not tools.exists():
 sys.path.insert(0, str(tools))
 import minitela_build as build
 import acf_codec
+import minitela_media as media
+
+if args.prepare_only:
+    if not (args.gif or args.video):
+        raise SystemExit("--prepare-only requer --gif ou --video.")
+    try:
+        summary = media.prepare(args.gif or args.video, args.output, "gif" if args.gif else "video")
+    except media.MediaError as error:
+        raise SystemExit(str(error))
+    print(json.dumps(summary, ensure_ascii=False))
+    raise SystemExit(0)
 
 os.environ.pop("LD_PRELOAD", None)
 settings_path = data / "minitela-images/settings.json"
@@ -57,28 +71,12 @@ with compile_lock(), tempfile.TemporaryDirectory(prefix="minitela-gif-") as stag
         custom = data / f"minitela/images/img{slot}.jpg"
         sources.append(str(custom if custom.is_file() else build.PADRAO[slot]))
     animation = None
-    if args.gif:
-        if args.gif.stat().st_size > 50 * 1024 * 1024:
-            raise SystemExit("Escolha um GIF de até 50 MB.")
-        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name", "-of", "json", str(args.gif)],
-            capture_output=True, text=True, check=True, timeout=15)
-        streams = json.loads(probe.stdout).get("streams", [])
-        if not streams or streams[0].get("codec_name") != "gif":
-            raise SystemExit("O arquivo selecionado não é um GIF.")
+    if args.gif or args.video:
         animation = Path(staging) / "animation.gif"
-        filters = ("fps=6,scale=240:240:force_original_aspect_ratio=decrease,"
-            "pad=240:240:(ow-iw)/2:(oh-ih)/2:color=white,split[a][b];"
-            "[a]palettegen=max_colors=128:reserve_transparent=0[p];[b][p]paletteuse=dither=none")
-        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(args.gif), "-t", "5", "-vf", filters, "-frames:v", "30",
-            "-gifflags", "0", "-loop", "0", str(animation)], check=True, timeout=30)
-        probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames",
-            "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames",
-            "-of", "json", str(animation)], capture_output=True, text=True,
-            check=True, timeout=15)
-        if int(json.loads(probe.stdout)["streams"][0]["nb_read_frames"]) < 2:
-            raise SystemExit("Este GIF não contém animação. Use o seletor de imagens.")
+        try:
+            media.prepare(args.gif or args.video, animation, "gif" if args.gif else "video")
+        except media.MediaError as error:
+            raise SystemExit(str(error))
         static_to_gif = build.to_gif
         def to_gif(source, target):
             if source == str(animation):

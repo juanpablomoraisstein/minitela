@@ -4,7 +4,8 @@
 static std::string source;
 static int sends = 0, chosen = 0, previewed = 0;
 static GtkWidget *find(GtkWidget *w, const char *label) {
-    if (GTK_IS_BUTTON(w) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(w)), label)) return w;
+    if (GTK_IS_BUTTON(w) && (!g_strcmp0(gtk_button_get_label(GTK_BUTTON(w)), label) ||
+                             !g_strcmp0(gtk_widget_get_name(w), label))) return w;
     if (GTK_IS_CONTAINER(w)) {
         GList *children=gtk_container_get_children(GTK_CONTAINER(w));
         for(GList *p=children;p;p=p->next) { GtkWidget *r=find(GTK_WIDGET(p->data),label); if(r){g_list_free(children);return r;} }
@@ -34,15 +35,22 @@ static gboolean accept_preview(gpointer) {
     }
     g_list_free(windows);return G_SOURCE_CONTINUE;
 }
-static void sent(GtkButton *,gpointer){sends++;}
+static GtkBuilder *builder;
+/* Stands in for the vendor transfer: its progress window opens and closes. */
+static void sent(GtkButton *,gpointer){
+    sends++;
+    GtkWidget *transfer=GTK_WIDGET(gtk_builder_get_object(builder,"on_sending_acf"));
+    gtk_widget_show(transfer);gtk_widget_hide(transfer);
+}
 int main(int argc,char **argv) {
     gtk_init(&argc,&argv);GError *error=nullptr;
     GtkBuilder *b=gtk_builder_new();g_assert(gtk_builder_add_from_file(b,"/usr/share/minitela/ui/interface.glade",&error));
+    builder=b;
     GtkWidget *main=GTK_WIDGET(gtk_builder_get_object(b,"minitela"));
     GtkWidget *images=GTK_WIDGET(gtk_builder_get_object(b,"choose_image_window"));
-    GtkWidget *gifs=GTK_WIDGET(gtk_builder_get_object(b,"box_gifs"));
-    GtkWidget *button=find(gifs,"Escolher GIF do computador…");g_assert(button);
-    gtk_builder_get_object(b,"box_gifs");g_assert(button==find(gifs,"Escolher GIF do computador…"));
+    /* "Escolher GIF" button: side panel of the new layout, or inside box_gifs (MINITELA_CLASSIC_UI). */
+    GtkWidget *button=find(main,"minitela-tab-gif");g_assert(button);
+    gtk_builder_get_object(b,"box_gifs");g_assert(button==find(main,"minitela-tab-gif"));
     source=std::string(g_get_user_data_dir())+"/foto com espaços.png";
     GdkPixbuf *pix=gdk_pixbuf_new(GDK_COLORSPACE_RGB,FALSE,8,600,300);gdk_pixbuf_fill(pix,0x11bb55ff);
     g_assert(gdk_pixbuf_save(pix,source.c_str(),"png",&error,nullptr));g_object_unref(pix);

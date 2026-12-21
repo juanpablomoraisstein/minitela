@@ -5,9 +5,17 @@
 #include <string.h>
 #include <glib/gstdio.h>
 #include <unistd.h>
+#include "minitela.h"
 /* JPEG paths are previews; the compiled ACF contains device images. */
 static char *image_path(int slot) {
     return g_strdup_printf("%s/minitela/images/img%d.jpg", g_get_user_data_dir(), slot);
+}
+char *minitela_slot_image_path(int slot) { return image_path(slot); }
+
+GObject *minitela_get(GtkBuilder *builder, const char *id) {
+    static GObject *(*get)(GtkBuilder *, const char *);
+    if (!get) get = dlsym(RTLD_NEXT, "gtk_builder_get_object");
+    return builder ? get(builder, id) : NULL;
 }
 
 static char *redirect(const char *path, const char *mode) {
@@ -29,6 +37,34 @@ static char *redirect(const char *path, const char *mode) {
     }
     return NULL;
 }
+
+#ifdef MINITELA_TRACE
+/* Diagnostic build only (-DMINITELA_TRACE): log AHMI frames written to the device.
+ * Read-only observation: the bytes are passed on unchanged. */
+ssize_t write(int fd, const void *buffer, size_t count) {
+    static ssize_t (*next)(int, const void *, size_t);
+    if (!next) next = dlsym(RTLD_NEXT, "write");
+    char link[64], target[128];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    if (n > 0) {
+        target[n] = 0;
+        if (strstr(target, "/dev/ttyACM") && count >= 6) {
+            const unsigned char *b = buffer;
+            const char *log = g_getenv("MINITELA_TRACE_FILE");
+            FILE *(*open_file)(const char *, const char *) = dlsym(RTLD_NEXT, "fopen");
+            FILE *out = log ? open_file(log, "a") : NULL;
+            if (out) {
+                fprintf(out, "%.3f len=%zu cmd=%02x%02x data=", g_get_monotonic_time() / 1e6, count, b[4], b[5]);
+                for (size_t i = 6; i < count && i < 40; i++) fprintf(out, "%02x", b[i]);
+                fputc('\n', out);
+                fclose(out);
+            }
+        }
+    }
+    return next(fd, buffer, count);
+}
+#endif
 
 FILE *fopen(const char *path, const char *mode) {
     FILE *(*next)(const char *, const char *) = dlsym(RTLD_NEXT, "fopen");
@@ -60,6 +96,18 @@ gboolean minitela_import_image(const char *source, int slot, GError **error) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Posição inválida");
         return FALSE;
     }
+    char *path = image_path(slot);
+    gboolean ok = minitela_import_image_to(source, path, error);
+    g_free(path);
+    return ok;
+}
+
+gboolean minitela_is_picture(const char *path) {
+    GdkPixbufFormat *format = path ? gdk_pixbuf_get_file_info(path, NULL, NULL) : NULL;
+    return format != NULL;
+}
+
+gboolean minitela_import_image_to(const char *source, const char *path, GError **error) {
     GdkPixbuf *input = gdk_pixbuf_new_from_file_at_scale(source, 215, 215, TRUE, error);
     if (!input) return FALSE;
     GdkPixbuf *oriented = gdk_pixbuf_apply_embedded_orientation(input);
@@ -76,7 +124,7 @@ gboolean minitela_import_image(const char *source, int slot, GError **error) {
     gboolean ok = gdk_pixbuf_save_to_buffer(canvas, &bytes, &length, "jpeg", error,
                                             "quality", "90", NULL);
     g_object_unref(canvas);
-    char *path = image_path(slot), *directory = g_path_get_dirname(path);
+    char *directory = g_path_get_dirname(path);
     if (ok && g_mkdir_with_parents(directory, 0700) != 0) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_ACCES,
                             "Não foi possível criar a pasta de imagens");
@@ -86,7 +134,6 @@ gboolean minitela_import_image(const char *source, int slot, GError **error) {
                         G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, error);
     g_free(bytes);
     g_free(directory);
-    g_free(path);
     return ok;
 }
 
@@ -105,7 +152,9 @@ static void refresh(GtkWidget *widget, gpointer unused) {
         gtk_container_foreach(GTK_CONTAINER(widget), refresh, NULL);
 }
 
-static void size_file_chooser(GtkWidget *dialog) {
+void minitela_size_file_chooser(GtkWidget *dialog);
+#define size_file_chooser minitela_size_file_chooser
+void minitela_size_file_chooser(GtkWidget *dialog) {
     GdkDisplay *display = gtk_widget_get_display(dialog);
     GdkMonitor *monitor = gdk_display_get_primary_monitor(display);
     int width = 760, height = 500;
@@ -162,6 +211,63 @@ static gboolean close_application(GtkWidget *widget, GdkEvent *event, gpointer u
     return TRUE;
 }
 
+void minitela_message(GtkWidget *near, GtkMessageType type, const char *title, const char *detail) {
+    GtkWidget *top = near ? gtk_widget_get_toplevel(near) : NULL;
+    GtkWidget *message = gtk_message_dialog_new(GTK_IS_WINDOW(top) ? GTK_WINDOW(top) : NULL,
+        GTK_DIALOG_MODAL, type, GTK_BUTTONS_CLOSE, "%s", title);
+    if (detail && *detail)
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(message), "%s", detail);
+    minitela_ui_scale_tree(message);
+    gtk_dialog_run(GTK_DIALOG(message));
+    gtk_widget_destroy(message);
+}
+
+/* One texture write at a time, whoever asked for it (the user, the GIF/video pages or
+ * the automatic rotation). The vendor transfer ends when its progress window hides. */
+static struct {
+    gboolean active, compiled;
+    MinitelaSendDone done;
+    gpointer data;
+    guint guard;
+} sending;
+
+static void send_finish(gboolean ok, const char *message) {
+    if (!sending.active) return;
+    MinitelaSendDone done = sending.done;
+    gpointer data = sending.data;
+    if (sending.guard) g_source_remove(sending.guard);
+    memset(&sending, 0, sizeof sending);
+    if (done) done(ok, message, data);
+}
+
+static gboolean send_guard_expired(gpointer unused) {
+    (void)unused;
+    sending.guard = 0;
+    send_finish(sending.compiled, sending.compiled ?
+        "O envio não confirmou o término; confira a MiniTela." : "A preparação não terminou a tempo.");
+    return G_SOURCE_REMOVE;
+}
+
+/* The vendor opens its progress window as soon as the transfer starts. If it does not
+ * (device unplugged, vendor error), do not keep everything else waiting. */
+static gboolean transfer_started_check(gpointer data) {
+    GtkWidget *transfer = data;
+    if (sending.active && sending.compiled && !gtk_widget_get_visible(transfer))
+        send_finish(FALSE, "A MiniTela não iniciou a transferência. Confira a conexão USB e tente de novo.");
+    return G_SOURCE_REMOVE;
+}
+
+static void vendor_transfer_hidden(GtkWidget *window, gpointer unused) {
+    (void)window; (void)unused;
+    if (sending.active && sending.compiled) send_finish(TRUE, NULL);
+}
+
+gboolean minitela_busy(GtkBuilder *builder) {
+    /* Also the vendor's own transfers (gallery GIFs), which do not pass through here. */
+    GObject *transfer = minitela_get(builder, "on_sending_acf");
+    return sending.active || (GTK_IS_WIDGET(transfer) && gtk_widget_get_visible(GTK_WIDGET(transfer)));
+}
+
 typedef struct { GtkWidget *button; GtkWidget *progress; } CompileJob;
 static void compiled(GObject *object, GAsyncResult *result, gpointer data) {
     CompileJob *job = data;
@@ -169,22 +275,38 @@ static void compiled(GObject *object, GAsyncResult *result, gpointer data) {
     GError *error = NULL;
     gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(object), result, &output, &errors, &error);
     if (ok) ok = g_subprocess_get_successful(G_SUBPROCESS(object));
-    gtk_widget_destroy(job->progress);
+    if (job->progress) gtk_widget_destroy(job->progress);
     gtk_widget_set_sensitive(job->button, TRUE);
     g_object_set_data(G_OBJECT(job->button), "minitela-compiling", NULL);
     if (ok) {
+        sending.compiled = TRUE;
+        if (sending.guard) g_source_remove(sending.guard);
+        sending.guard = g_timeout_add_seconds(240, send_guard_expired, NULL);
         g_object_set_data(G_OBJECT(job->button), "minitela-prepared", GINT_TO_POINTER(1));
         gtk_button_clicked(GTK_BUTTON(job->button));
         g_object_set_data(G_OBJECT(job->button), "minitela-prepared", NULL);
+        GtkBuilder *builder = g_object_get_data(G_OBJECT(job->button), "minitela-builder");
+        GObject *transfer = builder ? minitela_get(builder, "on_sending_acf") : NULL;
+        if (sending.active && GTK_IS_WIDGET(transfer))
+            g_timeout_add_full(G_PRIORITY_DEFAULT, 5000, transfer_started_check, g_object_ref(transfer), g_object_unref);
     } else {
-        GtkWidget *parent = gtk_widget_get_toplevel(job->button);
-        GtkWidget *message = gtk_message_dialog_new(GTK_IS_WINDOW(parent) ? GTK_WINDOW(parent) : NULL,
-            GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
-            "Não foi possível preparar os arquivos. Nada foi enviado.");
-        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(message), "%s\n%s",
-            error ? error->message : "Falha na compilação", errors ? errors : "");
-        gtk_dialog_run(GTK_DIALOG(message));
-        gtk_widget_destroy(message);
+        /* The script's last line is the user-facing reason (SystemExit message). */
+        char *reason = NULL;
+        if (errors && *errors) {
+            char **lines = g_strsplit(g_strstrip(errors), "\n", -1);
+            guint n = g_strv_length(lines);
+            reason = g_strdup(n ? lines[n - 1] : "");
+            g_strfreev(lines);
+        }
+        const char *detail = reason && *reason ? reason : error ? error->message : "Falha na preparação.";
+        gboolean quiet = sending.done != NULL;     /* the caller shows its own message */
+        char *copy = g_strdup(detail);
+        send_finish(FALSE, copy);
+        if (!quiet)
+            minitela_message(job->button, GTK_MESSAGE_ERROR,
+                             "Não foi possível preparar os arquivos. Nada foi enviado.", copy);
+        g_free(copy);
+        g_free(reason);
     }
     g_clear_error(&error);g_free(output);g_free(errors);
     g_object_unref(job->button);g_free(job);
@@ -196,27 +318,57 @@ static void compile_before_send(GtkButton *button, gpointer unused) {
     if (g_object_get_data(G_OBJECT(button), "minitela-compiling")) return;
     char *script = g_build_filename(g_get_user_data_dir(), "minitela-images", "compile-images.py", NULL);
     const char *gif = g_object_get_data(G_OBJECT(button), "minitela-gif-source");
-    const char *arguments[] = {"python3", script, gif ? "--gif" : NULL, gif, NULL};
+    const char *video = g_object_get_data(G_OBJECT(button), "minitela-video-source");
+    const char *arguments[] = {"python3", script, gif ? "--gif" : video ? "--video" : NULL,
+                               gif ? gif : video, NULL};
     GError *error = NULL;
     GSubprocess *process = g_subprocess_newv(arguments,
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
     g_free(script);
     if (!process) {
-        GtkWidget *message = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL,
-            GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "Não foi possível iniciar a preparação: %s", error->message);
-        gtk_dialog_run(GTK_DIALOG(message));gtk_widget_destroy(message);g_clear_error(&error);return;
+        if (sending.active) send_finish(FALSE, error->message);
+        else minitela_message(GTK_WIDGET(button), GTK_MESSAGE_ERROR, "Não foi possível iniciar a preparação", error->message);
+        g_clear_error(&error);
+        return;
+    }
+    if (!sending.active) {          /* a send started by the vendor UI itself */
+        sending.active = TRUE;
+        sending.guard = g_timeout_add_seconds(600, send_guard_expired, NULL);
     }
     g_object_set_data(G_OBJECT(button), "minitela-compiling", GINT_TO_POINTER(1));
     gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
     CompileJob *job = g_new0(CompileJob, 1);
     job->button = GTK_WIDGET(g_object_ref(button));
     GtkWidget *parent = gtk_widget_get_toplevel(GTK_WIDGET(button));
-    job->progress = gtk_message_dialog_new(GTK_IS_WINDOW(parent) ? GTK_WINDOW(parent) : NULL,
-        GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_NONE,
-        "%s", gif ? "Preparando o GIF animado para a MiniTela…" : "Preparando as três imagens para a MiniTela…");
-    gtk_widget_show(job->progress);
+    /* Automatic rotation runs in the background: no modal dialog for it. */
+    if (!g_object_get_data(G_OBJECT(button), "minitela-quiet")) {
+        job->progress = gtk_message_dialog_new(GTK_IS_WINDOW(parent) ? GTK_WINDOW(parent) : NULL,
+            GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_NONE, "%s",
+            video ? "Convertendo o vídeo para a MiniTela…" :
+            gif ? "Preparando o GIF animado para a MiniTela…" : "Preparando as três imagens para a MiniTela…");
+        minitela_ui_scale_tree(job->progress);
+        gtk_widget_show(job->progress);
+    }
     g_subprocess_communicate_utf8_async(process, NULL, NULL, compiled, job);
     g_object_unref(process);
+}
+
+gboolean minitela_send(GtkBuilder *builder, const char *kind, const char *source,
+                       MinitelaSendDone done, gpointer data) {
+    GtkWidget *send = GTK_WIDGET(minitela_get(builder, "send_images"));
+    if (sending.active || !GTK_IS_BUTTON(send)) return FALSE;
+    sending.active = TRUE;
+    sending.done = done;
+    sending.data = data;
+    sending.guard = g_timeout_add_seconds(600, send_guard_expired, NULL);
+    const char *key = !g_strcmp0(kind, "gif") ? "minitela-gif-source" :
+                      !g_strcmp0(kind, "video") ? "minitela-video-source" : NULL;
+    if (key) g_object_set_data(G_OBJECT(send), key, (gpointer)source);
+    g_object_set_data(G_OBJECT(send), "minitela-quiet", GINT_TO_POINTER(kind == NULL && done != NULL));
+    gtk_button_clicked(GTK_BUTTON(send));
+    if (key) g_object_set_data(G_OBJECT(send), key, NULL);
+    g_object_set_data(G_OBJECT(send), "minitela-quiet", NULL);
+    return TRUE;
 }
 
 /* GTK 3's animated GtkImage still uses this GdkPixbufAnimation API. */
@@ -272,8 +424,8 @@ GtkWidget *minitela_gif_preview(GdkPixbufAnimation *animation) {
     return preview->area;
 }
 
-static void remember_custom_media(GtkBuilder *builder);
-static void choose_gif(GtkButton *button, gpointer data) {
+#define remember_custom_media minitela_image_slot_reset
+void minitela_choose_gif(GtkButton *button, gpointer data) {
     GtkBuilder *builder = GTK_BUILDER(data);
     GtkWidget *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(button));
     GtkWindow *parent = GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : NULL;
@@ -323,16 +475,17 @@ static void choose_gif(GtkButton *button, gpointer data) {
         "Até 5 segundos, com 6 quadros por segundo.\nAs outras duas imagens serão preservadas.");
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 8);
+    minitela_ui_scale_tree(preview);
     gtk_widget_show_all(preview);
     int response = gtk_dialog_run(GTK_DIALOG(preview));
     gtk_widget_destroy(preview);
     if (response == GTK_RESPONSE_ACCEPT) {
-        remember_custom_media(builder);
-        GtkWidget *send = GTK_WIDGET(gtk_builder_get_object(builder, "send_images"));
-        if (GTK_IS_BUTTON(send)) {
-            g_object_set_data(G_OBJECT(send), "minitela-gif-source", source);
-            gtk_button_clicked(GTK_BUTTON(send));
-            g_object_set_data(G_OBJECT(send), "minitela-gif-source", NULL);
+        if (minitela_busy(builder)) {
+            minitela_message(GTK_WIDGET(button), GTK_MESSAGE_WARNING, "Já existe um envio em andamento",
+                             "Aguarde o término e tente novamente.");
+        } else {
+            remember_custom_media(builder);
+            minitela_send(builder, "gif", source, NULL, NULL);
         }
     }
     g_free(source);
@@ -378,7 +531,7 @@ static void profile_save(SavedProfile *profile) {
         g_warning("MiniTela: não foi possível salvar a página: %s", error ? error->message : "falha ao criar pasta");
     g_clear_error(&error);g_free(dir);g_free(contents);g_key_file_unref(key);
 }
-static void remember_custom_media(GtkBuilder *builder) {
+void minitela_image_slot_reset(GtkBuilder *builder) {
     SavedProfile *profile = g_object_get_data(G_OBJECT(builder), "minitela-profile");
     if (!profile) return;
     g_free(profile->page);profile->page = g_strdup("image_event_box");profile->slot = 0;
@@ -409,6 +562,24 @@ static void profile_rotation_changed(GObject *object, GParamSpec *spec, gpointer
     else profile->rotate_images = gtk_switch_get_active(GTK_SWITCH(object));
     profile_save(profile);
 }
+int minitela_image_slot(GtkBuilder *builder) {
+    SavedProfile *profile = g_object_get_data(G_OBJECT(builder), "minitela-profile");
+    return profile ? profile->slot : 0;
+}
+
+/* The vendor arrows send the page command for positions 1-3 (verified on the USB
+ * traffic: pages 5, 6, 7) without touching the flash. */
+void minitela_show_image_slot(GtkBuilder *builder, int slot) {
+    SavedProfile *profile = g_object_get_data(G_OBJECT(builder), "minitela-profile");
+    if (!profile) return;
+    slot = ((slot % 3) + 3) % 3;
+    int forward = (slot - profile->slot + 3) % 3;
+    const char *id = forward == 2 ? "last_image" : "next_image";
+    int clicks = forward == 2 ? 1 : forward;
+    GtkWidget *arrow = GTK_WIDGET(profile_get(profile, id));
+    for (int i = 0; i < clicks && GTK_IS_BUTTON(arrow); i++) gtk_button_clicked(GTK_BUTTON(arrow));
+}
+
 static gboolean profile_restore(gpointer data) {
     GtkBuilder *builder = data;
     SavedProfile *profile = g_object_get_data(G_OBJECT(builder), "minitela-profile");
@@ -486,19 +657,25 @@ static void attach_profile(GtkBuilder *builder) {
     g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, 2, profile_restore, g_object_ref(builder), g_object_unref);
 }
 
-static void add_tab_controls(GtkBuilder *builder) {
-    if (g_object_get_data(G_OBJECT(builder), "minitela-tabs-ready")) return;
-    GObject *(*get)(GtkBuilder *, const char *) = dlsym(RTLD_NEXT, "gtk_builder_get_object");
-    GtkWidget *gifs = GTK_WIDGET(get(builder, "box_gifs"));
-    GtkWidget *images = GTK_WIDGET(get(builder, "box_imagens"));
-    if (!GTK_IS_BOX(gifs) || !GTK_IS_BOX(images)) return;
-    g_object_set_data(G_OBJECT(builder), "minitela-tabs-ready", GINT_TO_POINTER(1));
-    attach_profile(builder);
+/* Every send of the three images goes through compile-images.py first. Attached here
+ * and on the vendor's own lookup, whichever comes first, before its handler. */
+static void attach_send_hook(GtkBuilder *builder) {
+    GObject *object = minitela_get(builder, "send_images");
+    if (!GTK_IS_BUTTON(object) || g_object_get_data(object, "minitela-compile-ready")) return;
+    g_object_set_data(object, "minitela-compile-ready", GINT_TO_POINTER(1));
+    g_object_set_data(object, "minitela-builder", builder);
+    g_signal_connect(object, "clicked", G_CALLBACK(compile_before_send), NULL);
+}
+
+/* Previous placement, kept for vendor layouts the new UI does not recognise. */
+static void add_classic_controls(GtkBuilder *builder) {
+    GtkWidget *gifs = GTK_WIDGET(minitela_get(builder, "box_gifs"));
+    GtkWidget *images = GTK_WIDGET(minitela_get(builder, "box_imagens"));
     GtkWidget *button = gtk_button_new_with_label("Escolher GIF do computador…");
     gtk_widget_set_name(button, "minitela-tab-gif");
     gtk_box_pack_start(GTK_BOX(gifs), button, FALSE, FALSE, 6);
     gtk_box_reorder_child(GTK_BOX(gifs), button, 0);
-    g_signal_connect_object(button, "clicked", G_CALLBACK(choose_gif), builder, 0);
+    g_signal_connect_object(button, "clicked", G_CALLBACK(minitela_choose_gif), builder, 0);
     gtk_widget_show(button);
     GtkWidget *help = gtk_label_new("GIFs: escolha um arquivo .gif animado do computador.\nApós enviar, ele aparece na primeira posição de Imagens da MiniTela.");
     gtk_label_set_line_wrap(GTK_LABEL(help), TRUE);
@@ -511,6 +688,20 @@ static void add_tab_controls(GtkBuilder *builder) {
     gtk_box_pack_start(GTK_BOX(images), hint, FALSE, FALSE, 6);
     gtk_box_reorder_child(GTK_BOX(images), hint, 0);
     gtk_widget_show(hint);
+}
+
+static void add_tab_controls(GtkBuilder *builder) {
+    if (g_object_get_data(G_OBJECT(builder), "minitela-tabs-ready")) return;
+    GtkWidget *gifs = GTK_WIDGET(minitela_get(builder, "box_gifs"));
+    GtkWidget *images = GTK_WIDGET(minitela_get(builder, "box_imagens"));
+    if (!GTK_IS_BOX(gifs) || !GTK_IS_BOX(images)) return;
+    g_object_set_data(G_OBJECT(builder), "minitela-tabs-ready", GINT_TO_POINTER(1));
+    attach_send_hook(builder);
+    attach_profile(builder);
+    GObject *transfer = minitela_get(builder, "on_sending_acf");
+    if (GTK_IS_WIDGET(transfer)) g_signal_connect(transfer, "hide", G_CALLBACK(vendor_transfer_hidden), NULL);
+    if (g_getenv("MINITELA_CLASSIC_UI") || !minitela_ui_setup(builder)) add_classic_controls(builder);
+    minitela_media_setup(builder);
 }
 
 GObject *gtk_builder_get_object(GtkBuilder *builder, const char *name) {
@@ -527,16 +718,12 @@ GObject *gtk_builder_get_object(GtkBuilder *builder, const char *name) {
             gtk_widget_set_margin_bottom(button, 10);
             gtk_box_pack_start(GTK_BOX(box), button, FALSE, FALSE, 0);
             gtk_box_reorder_child(GTK_BOX(box), button, 0);
-            g_signal_connect_object(button, "clicked", G_CALLBACK(choose_gif), builder, 0);
+            g_signal_connect_object(button, "clicked", G_CALLBACK(minitela_choose_gif), builder, 0);
             gtk_widget_show(button);
             g_object_set_data(object, "minitela-custom-gif-ready", GINT_TO_POINTER(1));
         }
     }
-    if (object && !strcmp(name, "send_images") && GTK_IS_BUTTON(object) &&
-        !g_object_get_data(object, "minitela-compile-ready")) {
-        g_object_set_data(object, "minitela-compile-ready", GINT_TO_POINTER(1));
-        g_signal_connect(object, "clicked", G_CALLBACK(compile_before_send), NULL);
-    }
+    if (object && !strcmp(name, "send_images")) attach_send_hook(builder);
     if (object && !strcmp(name, "minitela") && GTK_IS_WINDOW(object) &&
         !g_object_get_data(object, "minitela-close-ready")) {
         g_object_set_data(object, "minitela-close-ready", GINT_TO_POINTER(1));

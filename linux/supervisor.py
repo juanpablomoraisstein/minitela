@@ -87,6 +87,15 @@ def main():
     launcher=Path.home()/'.local/bin/minitela-positivo'
     def launch():
         env=dict(os.environ)
+        # The service may start before the compositor imports its environment.
+        # Refresh graphical variables on every retry, including after a new login.
+        result=subprocess.run(['systemctl','--user','show-environment'],
+                              capture_output=True,text=True,timeout=5)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                key,separator,value=line.partition('=')
+                if separator and key in ('DISPLAY','WAYLAND_DISPLAY','XAUTHORITY'):
+                    env[key]=value
         env['MINITELA_SERVICE_PROCESS']='1'
         return subprocess.Popen([str(launcher),'--background'],env=env,stdout=subprocess.DEVNULL)
     supervisor=Supervisor(launch)

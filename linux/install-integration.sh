@@ -5,10 +5,21 @@ cd -- "$(dirname -- "$0")/.."
 test -x /usr/share/minitela/minitela || { echo 'Instale o aplicativo original 1.0.20 primeiro.' >&2; exit 1; }
 target="${XDG_DATA_HOME:-$HOME/.local/share}/minitela-images"
 mkdir -p "$target/tools" "$HOME/.local/bin" "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-cc -shared -fPIC -Wall -Wextra -Werror -O2 -o "$target/.extension-new.so" linux/images.c $(pkg-config --cflags --libs gtk+-3.0) -ldl
+for tool in cc pkg-config python3 ffmpeg ffprobe; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "Falta o programa: $tool (veja Requisitos no README)." >&2; exit 1; }
+done
+cc -shared -fPIC -Wall -Wextra -Werror -O2 -o "$target/.extension-new.so" \
+    linux/images.c linux/ui.c linux/media.c linux/slideshow.c $(pkg-config --cflags --libs gtk+-3.0) -ldl -lm
 mv "$target/.extension-new.so" "$target/libminitela-images.so"
 cp compile-images.py linux/supervisor.py "$target/"
-cp tools/acf_codec.py tools/minitela_build.py "$target/tools/"
+cp tools/acf_codec.py tools/minitela_build.py tools/minitela_media.py "$target/tools/"
+# Window layout: stylesheet and the icon the vendor package lacks (Vídeos).
+cp linux/theme.css linux/ui_theme.py "$target/"
+if python3 -c 'import PIL' >/dev/null 2>&1; then
+    python3 "$target/ui_theme.py" --output "$target"
+else
+    printf '%s\n' 'Pillow ausente: o item Vídeos fica sem ícone (instale python-pillow e reinstale).'
+fi
 install -m 755 linux/minitela-positivo "$HOME/.local/bin/minitela-positivo"
 python3 - <<'PY'
 from pathlib import Path

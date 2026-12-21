@@ -13,3 +13,4 @@ workspace/
 wineprefix/
 settings.json
 display.ini
+!docs/*.png
