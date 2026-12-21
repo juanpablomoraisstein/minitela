@@ -190,7 +190,7 @@ todas as portas. No Windows, confira se a interface CDC aparece nas portas COM.
 | Plataforma | Implementação | Validação |
 |---|---|---|
 | Omarchy/Arch, Hyprland (XWayland), app 1.0.20 | Extensão GTK (`linux/`) | Interface, conversões e envios físicos testados (veja VALIDACAO.md) |
-| Debian/Ubuntu, Fedora e outras com o app 1.0.20 | Extensão GTK | Compilação incluída no CI do GitHub (Ubuntu); uso real não testado |
+| Debian/Ubuntu, Fedora e outras com o app 1.0.20 | Extensão GTK | Compilação e testes verificados no CI do GitHub (Ubuntu); uso real não testado |
 | Windows 11 e Linux sem o app original | App portátil Python/Tk (imagens e GIFs) | Preparado; sem teste físico nesses sistemas |
 
 A interface nova, os vídeos e a rotação automática existem apenas na extensão Linux.

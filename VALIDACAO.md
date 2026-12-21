@@ -20,6 +20,8 @@ Máquina: Omarchy/Arch, Hyprland/Wayland com XWayland (`force_zero_scaling`), mo
 | D. Vídeo | Recusas com mensagem clara: 55,7 MB, arquivo corrompido, só áudio (m4a e mp4), imagem renomeada para .mp4, GIF na página de vídeo e vídeo na página de GIF. | Passou |
 | D. Vídeo | Problema encontrado e corrigido: uma imagem renomeada para .mp4 travava o FFmpeg (fundo de duração infinita). | Corrigido |
 | E. Rotação | 7 testes do agendador (`linux/test-slideshow.c`), com relógio simulado: exatamente os 8 intervalos, até 3 imagens sem regravação, grupos de 3 acima disso, remoção mantendo a imagem atual, 24 trocas em 24 h a 1 hora, relógio que volta no tempo, pausa e persistência. | Passou |
+| CI do GitHub | Execução 50698481911: testes Python no Ubuntu e no Windows (3.11 e 3.13), conversão de mídia, compilação da extensão e testes do agendador e da escala. | Passou |
+| Instalação | ZIP baixado do GitHub após a publicação: instalador executável, instalação e `configure.py` em pasta pessoal vazia. | Passou |
 | Instalação | Passos do README em uma pasta pessoal vazia: instalação, extração do AppImage, `configure.py` e primeira compilação (novo prefixo Wine, 34 s), com checksum válido. | Passou |
 
 ### Testes físicos (com a MiniTela conectada)
@@ -102,7 +104,7 @@ XWayland, MiniTela 1.0.20, USB 0324:0324.
   transferência física por esse novo cliente ainda não foi validada.
 - O dispositivo não tem sensor de imagem acessível para comprovar a aparência do
   painel físico. Logs de transferência não substituem inspeção visual do aparelho.
-- CI preparado, ainda não executado no GitHub; o repositório permanece local.
+- CI preparado, ainda não executado no GitHub; o repositório permanece local. (Executado depois: veja a validação de 20/12/2026.)
 
 ## Correção de persistência em 30/10/2026
 
