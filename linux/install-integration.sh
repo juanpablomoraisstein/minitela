@@ -26,7 +26,10 @@ from pathlib import Path
 import os
 path=Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'applications/minitela.desktop'
 launcher=str(Path.home()/'.local/bin/minitela-positivo').replace('\\','\\\\').replace('"','\\"').replace('$','\\$').replace('`','\\`').replace('%','%%')
-path.write_text('[Desktop Entry]\nType=Application\nName=Minitela\nExec="'+launcher+'"\nTerminal=false\nCategories=Utility;\n')
+# Same name, comment and logo as the vendor's own entry, which this one replaces.
+icon='/usr/share/minitela/resources/minitelaIcon.png'
+path.write_text('[Desktop Entry]\nType=Application\nName=Minitela\nComment=Aplicação Minitela para controle\nExec="'+launcher+'"\n'
+                'Icon='+icon+'\nStartupWMClass=Minitela\nTerminal=false\nCategories=Utility;\n')
 PY
 # Optional user-service integration: systemd/logind and system Python GI.
 if command -v systemctl >/dev/null 2>&1 && python3 -c 'import gi; gi.require_version("Gio", "2.0")' >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
@@ -41,7 +44,8 @@ content=Path('linux/minitela.service').read_text().replace('%h/.local/share/mini
 (units/'minitela.service').write_text(content)
 autostart=config/'autostart';autostart.mkdir(parents=True,exist_ok=True)
 launcher=str(Path.home()/'.local/bin/minitela-positivo').replace('\\','\\\\').replace('"','\\"').replace('$','\\$').replace('`','\\`').replace('%','%%')
-(autostart/'minitela.desktop').write_text('[Desktop Entry]\nType=Application\nName=Minitela\nExec="'+launcher+'" --background\nTerminal=false\n')
+(autostart/'minitela.desktop').write_text('[Desktop Entry]\nType=Application\nName=Minitela\nExec="'+launcher+'" --background\n'
+                                         'Icon=/usr/share/minitela/resources/minitelaIcon.png\nTerminal=false\n')
 PY_SERVICE
 systemctl --user daemon-reload
 systemctl --user enable minitela.service
